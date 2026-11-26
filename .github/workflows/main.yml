@@ -1,0 +1,95 @@
+name: 'My Cloud PC'
+run-name: Remote Desktop session started by @${{ github.actor }}
+
+on:
+  workflow_dispatch:
+
+env:
+  RDP_USER: CloudUser
+  RDP_FULLNAME: 'Cloud User'
+  SESSION_MINUTES: 350
+
+jobs:
+  rdp-session:
+    name: Windows Remote Desktop (Tailscale)
+    runs-on: windows-latest
+    timeout-minutes: 360 # GitHub-hosted job hard limit is 6h
+
+    steps:
+      - name: Enable Remote Desktop
+        run: |
+          # Network Level Authentication stays on: credentials are sent by your client, so keyboard layout can't break them
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0
+          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389 | Out-Null
+          Restart-Service -Name TermService -Force
+          Write-Host "Remote Desktop enabled on port 3389."
+
+      - name: Create user account
+        env:
+          RDP_PASSWORD_SECRET: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $password = $env:RDP_PASSWORD_SECRET
+          if (-not $password -or $password.Length -lt 8) { Write-Error "Repository secret RDP_PASSWORD is missing or shorter than 8 characters."; exit 1 }
+          New-LocalUser -Name $env:RDP_USER -FullName $env:RDP_FULLNAME -Password (ConvertTo-SecureString $password -AsPlainText -Force) -AccountNeverExpires -PasswordNeverExpires | Out-Null
+          Add-LocalGroupMember -Group "Administrators" -Member $env:RDP_USER
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $env:RDP_USER
+          "RDP_PASSWORD=$password" >> $env:GITHUB_ENV
+          Write-Host "User '$env:RDP_USER' created with administrator rights."
+
+      - name: Install Tailscale
+        run: |
+          $msi = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" -OutFile $msi
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$msi`"", "/quiet", "/norestart" -Wait
+          Write-Host "Tailscale installed."
+
+      - name: Connect to Tailscale network
+        run: |
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          & $ts up --authkey="${{ secrets.TAILSCALE_AUTH_KEY }}" --hostname="my-cloud-pc-$env:GITHUB_RUN_NUMBER"
+          $ip = $null
+          for ($i = 0; -not $ip -and $i -lt 12; $i++) { Start-Sleep 5; $ip = & $ts ip -4 }
+          if (-not $ip) { Write-Error "Tailscale did not assign an IP address. Check the TAILSCALE_AUTH_KEY secret."; exit 1 }
+          "TAILSCALE_IP=$ip" >> $env:GITHUB_ENV
+          Write-Host "Connected to Tailscale as my-cloud-pc-$env:GITHUB_RUN_NUMBER ($ip)."
+
+      - name: Verify RDP is reachable
+        run: |
+          if (-not (Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389 -WarningAction SilentlyContinue).TcpTestSucceeded) { Write-Error "Port 3389 is not reachable."; exit 1 }
+          Write-Host "RDP port 3389 is reachable at $env:TAILSCALE_IP."
+
+      - name: Publish connection details
+        run: |
+          @"
+          ## Remote Desktop is ready
+
+          | | |
+          |---|---|
+          | **Address** | ``$env:TAILSCALE_IP`` |
+          | **Username** | ``.\$env:RDP_USER`` |
+          | **Password** | ``$env:RDP_PASSWORD`` |
+
+           1. Make sure Tailscale is running on your PC and signed in to the same account.
+           2. Open **Remote Desktop Connection** and enter the address above.
+           3. Sign in with the username and password above.
+
+          The session ends after about 6 h, or when this run is cancelled.
+          "@ >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Keep session alive
+        run: |
+          Write-Host "=============================="
+          Write-Host "  My Cloud PC - session is LIVE"
+          Write-Host "--------------------------------------------"
+          Write-Host "  Address  : $env:TAILSCALE_IP"
+          Write-Host "  Username : .\$env:RDP_USER"
+          Write-Host "  Password : $env:RDP_PASSWORD"
+          Write-Host "=============================="
+          Write-Host "Cancel this run to end the session early."
+          $start = Get-Date
+          $end = $start.AddMinutes([int]$env:SESSION_MINUTES)
+          while ((Get-Date) -lt $end) {
+              Start-Sleep 300
+              Write-Host ("[{0:HH:mm}] Session active - uptime {1:hh\:mm}" -f (Get-Date), ((Get-Date) - $start))
+          }
+          Write-Host "Session time limit reached. Ending session."
